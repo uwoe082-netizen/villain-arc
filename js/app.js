@@ -408,22 +408,44 @@ const App = {
       itemEl.classList.remove("is-complete");
       Gamification.awardXP(-XP_RULES.EXERCISE_CHECK, "Uncheck");
       log.totalXPEarned = Math.max(0, log.totalXPEarned - XP_RULES.EXERCISE_CHECK);
+
+      // "Uncheck = hapus jejak hari ini" untuk exercise ini: reps yang tercatat
+      // HARI INI dan counter kumulatif yang baru saja ditambahkannya dibatalkan.
+      // PR (rekor) dan achievement yang SUDAH unlock TIDAK ikut dihapus — itu
+      // prestasi yang sudah benar-benar terjadi sekali, bukan status live yang
+      // ikut checklist. Ini standar di semua game/habit-tracker: trophy tidak
+      // hilang gara-gara kotak centang dibatalkan.
+      if (entry.effectsApplied) {
+        if (exerciseId.includes("pushup") || exerciseId === "pushup-failure") {
+          const revertAmount = entry.reps[0] || 0;
+          AppData.setTotalPushupReps(Math.max(0, AppData.getTotalPushupReps() - revertAmount));
+        }
+        entry.effectsApplied = false;
+      }
+      entry.reps = [];
     }
 
     const allDone = day.exercises.every((ex) => log.exercises.find((e) => e.id === ex.id)?.completed);
+    const wasBonusAwarded = log.bonusAwarded;
     log.allCompleted = allDone;
     if (allDone) log.completedAt = this.formatTimeHM(now);
 
-    await WorkoutLogs.save(log);
-
-    // Bonus "hari selesai" hanya diberikan SEKALI per tanggal. Pakai flag
-    // bonusAwarded (tidak pernah direset oleh uncheck) — beda dari allCompleted
-    // yang live mengikuti status checklist. Sebelumnya keduanya sama-sama
-    // "allCompleted", jadi uncheck lalu re-check exercise terakhir bisa
-    // memicu ulang seluruh bonus (XP, streak milestone, heartbreak count)
-    // tanpa batas.
-    if (allDone && !log.bonusAwarded) {
-      await this.onDayComplete(day, now, log);
+    if (!allDone && wasBonusAwarded) {
+      // Hari yang tadinya lengkap baru saja dibatalkan (salah satu exercise
+      // di-uncheck) — batalkan bonus hari itu secara presisi & simetris supaya
+      // saldo XP kembali sama seperti sebelum hari itu selesai. Kalau nanti
+      // di-check ulang sampai lengkap lagi, onDayComplete() di bawah akan
+      // memberi bonus SEKALI lagi — total bersih tetap benar, tidak dobel.
+      await this.undoDayComplete(log);
+    } else {
+      await WorkoutLogs.save(log);
+      // Bonus "hari selesai" hanya diberikan SEKALI selama log.bonusAwarded
+      // masih true. Flag ini di-reset ke false oleh undoDayComplete() di atas
+      // saat hari dibatalkan, jadi check ulang sampai lengkap akan memicu
+      // bonus lagi — tapi persis satu kali, bukan menumpuk.
+      if (allDone && !log.bonusAwarded) {
+        await this.onDayComplete(day, now, log);
+      }
     }
 
     await Gamification.recomputeStreak();
@@ -447,27 +469,25 @@ const App = {
   async onDayComplete(day, now, log) {
     let bonusXP = XP_RULES.DAY_COMPLETE_BONUS;
     let title = "MISSION COMPLETE";
-    if (day.type === "HEARTBREAK") {
+    const heartbreakCounted = day.type === "HEARTBREAK";
+    if (heartbreakCounted) {
       bonusXP = XP_RULES.DAY_COMPLETE_BONUS + XP_RULES.HEARTBREAK_COMPLETE_BONUS;
       title = "HEARTBREAK SESSION COMPLETE";
       AppData.setHeartbreakCompletedCount(AppData.getHeartbreakCompletedCount() + 1);
     }
     // Dihitung sekali per HARI (bukan per exercise) — sesuai deskripsi
     // achievement "Selesaikan workout sebelum jam X sebanyak N kali".
-    const isEarly515 = now.getHours() < 5 || (now.getHours() === 5 && now.getMinutes() <= 15);
-    const isEarly530 = now.getHours() < 5 || (now.getHours() === 5 && now.getMinutes() <= 30);
-    if (isEarly515) {
+    const earlyRiserCounted = now.getHours() < 5 || (now.getHours() === 5 && now.getMinutes() <= 15);
+    const dawnWarriorCounted = now.getHours() < 5 || (now.getHours() === 5 && now.getMinutes() <= 30);
+    if (earlyRiserCounted) {
       bonusXP += XP_RULES.EARLY_RISER_BONUS;
       AppData.setEarlyRiserCount(AppData.getEarlyRiserCount() + 1);
     }
-    if (isEarly530) {
+    if (dawnWarriorCounted) {
       AppData.setDawnWarriorCount(AppData.getDawnWarriorCount() + 1);
     }
 
     const result = Gamification.awardXP(bonusXP, "Day complete");
-    log.totalXPEarned += bonusXP;
-    log.bonusAwarded = true;
-    await WorkoutLogs.save(log);
 
     const streak = await Gamification.recomputeStreak();
     let milestoneBonus = 0;
@@ -475,6 +495,17 @@ const App = {
       Gamification.awardXP(XP_RULES.STREAK_MILESTONE, "Streak milestone");
       milestoneBonus = XP_RULES.STREAK_MILESTONE;
     }
+
+    // Simpan persis apa yang diberikan supaya bisa dibatalkan presisi kalau
+    // nanti hari ini di-uncheck lagi (lihat undoDayComplete).
+    log.totalXPEarned += bonusXP + milestoneBonus;
+    log.bonusAwarded = true;
+    log.bonusXPAwarded = bonusXP;
+    log.milestoneBonusAwarded = milestoneBonus;
+    log.heartbreakCounted = heartbreakCounted;
+    log.earlyRiserCounted = earlyRiserCounted;
+    log.dawnWarriorCounted = dawnWarriorCounted;
+    await WorkoutLogs.save(log);
 
     const unlocked = await Gamification.checkAchievements({ painConverterSelfReport: day.type === "HEARTBREAK" });
 
@@ -485,6 +516,34 @@ const App = {
     });
 
     unlocked.forEach((id) => setTimeout(() => this.announceAchievement(id), 800));
+  },
+
+  // Kebalikan presis dari onDayComplete(): dipanggil saat hari yang TADINYA
+  // sudah lengkap jadi tidak lengkap lagi gara-gara satu exercise di-uncheck.
+  // Achievement yang sudah unlock TIDAK dibatalkan (permanen, seperti trophy).
+  async undoDayComplete(log) {
+    const totalToRevert = (log.bonusXPAwarded || 0) + (log.milestoneBonusAwarded || 0);
+    Gamification.awardXP(-totalToRevert, "Undo day complete");
+    log.totalXPEarned = Math.max(0, log.totalXPEarned - totalToRevert);
+
+    if (log.heartbreakCounted) {
+      AppData.setHeartbreakCompletedCount(Math.max(0, AppData.getHeartbreakCompletedCount() - 1));
+    }
+    if (log.earlyRiserCounted) {
+      AppData.setEarlyRiserCount(Math.max(0, AppData.getEarlyRiserCount() - 1));
+    }
+    if (log.dawnWarriorCounted) {
+      AppData.setDawnWarriorCount(Math.max(0, AppData.getDawnWarriorCount() - 1));
+    }
+
+    log.bonusAwarded = false;
+    log.bonusXPAwarded = 0;
+    log.milestoneBonusAwarded = 0;
+    log.heartbreakCounted = false;
+    log.earlyRiserCounted = false;
+    log.dawnWarriorCounted = false;
+    log.completedAt = null;
+    await WorkoutLogs.save(log);
   },
 
   announceAchievement(id) {
