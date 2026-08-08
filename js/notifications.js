@@ -74,6 +74,16 @@ const Notifications = {
   checkFallbackReminder() {
     const settings = AppData.getSettings();
     if (!settings.notification_enabled) return null;
+
+    // Sebelumnya kondisi jam di komentar di atas tidak pernah benar-benar
+    // dicek — reminder muncul kapan saja app dibuka, termasuk jam 8 malam,
+    // meski user set jam notifikasi 04:55. Sekarang dibandingkan ke
+    // settings.notification_time.
+    const [targetH, targetM] = (settings.notification_time || "04:55").split(":").map(Number);
+    const now = new Date();
+    const isPastTarget = now.getHours() > targetH || (now.getHours() === targetH && now.getMinutes() >= targetM);
+    if (!isPastTarget) return null;
+
     const today = Gamification.dateKey();
     const seenKey = "va_reminder_seen_" + today;
     if (Store.get(seenKey, false)) return null;
