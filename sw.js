@@ -1,4 +1,4 @@
-const CACHE_NAME = "villain-arc-v1";
+const CACHE_NAME = "villain-arc-v2";
 const PRECACHE_URLS = [
   "./",
   "./index.html",
